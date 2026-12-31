@@ -244,14 +244,21 @@ export function sanitizePayload(value: unknown): unknown {
  * non-serializable values by substituting markers instead of throwing.
  */
 function replacer() {
+  const ancestors: object[] = [];
   const seen = new WeakSet<object>();
   return function (this: unknown, _key: string, value: unknown): unknown {
     if (typeof value === 'bigint') return `${value.toString()}n`;
     if (typeof value === 'function') return '[Function]';
     if (typeof value === 'symbol') return value.toString();
     if (value !== null && typeof value === 'object') {
-      if (seen.has(value as object)) return '[Circular]';
-      seen.add(value as object);
+      // JSON.stringify calls the replacer with the property's containing object
+      // as 'this'. Remove completed branches so only actual ancestors are seen.
+      while (ancestors.length > 0 && ancestors[ancestors.length - 1] !== this) {
+        seen.delete(ancestors.pop()!);
+      }
+      if (seen.has(value)) return '[Circular]';
+      ancestors.push(value);
+      seen.add(value);
     }
     return value;
   };

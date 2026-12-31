@@ -152,6 +152,65 @@ describe('Agent tool-use capture', () => {
       expect(body.payload.tool_input).toEqual({ name: 'root', self: '[Circular]' });
     });
 
+    it('preserves shared object and array references in manual records', async () => {
+      const loc = { lat: 1, lng: 2 };
+      await client.tools.record({
+        toolName: 'route',
+        toolInput: { from: loc, to: loc },
+        toolOutput: [loc, loc],
+        durationMs: 1,
+      });
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(body.payload.tool_input).toEqual({ from: { lat: 1, lng: 2 }, to: { lat: 1, lng: 2 } });
+      expect(body.payload.tool_output).toEqual([{ lat: 1, lng: 2 }, { lat: 1, lng: 2 }]);
+    });
+
+    it('marks actual ancestor cycles without discarding repeated sibling branches', async () => {
+      const child: Record<string, unknown> = { name: 'child' };
+      const branch = { child };
+      child.parent = branch;
+      const input = { left: branch, right: branch };
+      const output = [branch, branch];
+      const tool = client.tool('shared_cycle', async (_arg: unknown) => output);
+
+      expect(await tool(input)).toBe(output);
+      await flushAsync();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      const serialized = { child: { name: 'child', parent: '[Circular]' } };
+      expect(body.payload.tool_input).toEqual({ left: serialized, right: serialized });
+      expect(body.payload.tool_output).toEqual([serialized, serialized]);
+    });
+
+    it('preserves shared values returned by toJSON', async () => {
+      const shared = { answer: 42 };
+      const wrapped = { toJSON: () => shared };
+      await client.tools.record({
+        toolName: 'json_value',
+        toolInput: { wrapped, shared },
+        durationMs: 1,
+      });
+
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(body.payload.tool_input).toEqual({ wrapped: { answer: 42 }, shared: { answer: 42 } });
+    });
+
+    it('counts repeated object copies toward the tool payload size limit', async () => {
+      const shared = { text: 'x'.repeat(150 * 1024) };
+      await client.tools.record({
+        toolName: 'shared_large',
+        toolInput: [shared, shared],
+        durationMs: 1,
+      });
+
+      const body = JSON.parse(fetchMock.mock.calls[0][1].body);
+      expect(body.payload.tool_input._signalvault_truncated).toBe(true);
+      expect(body.payload.tool_input._signalvault_original_bytes).toBeGreaterThan(256 * 1024);
+    });
+
     it('serializes BigInt arguments as a string with n suffix', async () => {
       const tool = client.tool('bigint_tool', async (_n: bigint) => 'ok');
       await tool(BigInt(42));
