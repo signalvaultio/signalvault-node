@@ -1,4 +1,5 @@
 import {
+  CreateOptions,
   FailMode,
   SignalVaultBlockedError,
   SignalVaultClient,
@@ -43,6 +44,8 @@ function roleOf(body: any): string {
 interface Options {
   failMode?: FailMode;
   provider?: 'openai' | 'anthropic';
+  metadata?: Record<string, unknown>;
+  mirrorMode?: boolean;
   /** Thrown by the provider call. */
   providerError?: Error;
   /** The answer to every fallback ai.request. Default: 200 {}. */
@@ -78,7 +81,8 @@ function setup(preflight: Reply | Error, options: Options = {}) {
     apiKey: 'sk_test_abc',
     openaiApiKey: 'sk-fake',
     failMode: options.failMode,
-    metadata: METADATA,
+    metadata: options.metadata ?? METADATA,
+    mirrorMode: options.mirrorMode,
   });
   clients.push(client);
 
@@ -115,10 +119,10 @@ function setup(preflight: Reply | Error, options: Options = {}) {
     },
   };
 
-  const create = (params: Record<string, unknown> = {}): Promise<any> =>
+  const create = (params: Record<string, unknown> = {}, createOptions?: CreateOptions): Promise<any> =>
     options.provider === 'anthropic'
-      ? client.messages.create({ model: 'claude-sonnet-4-5', max_tokens: 5, messages, ...params })
-      : client.chat.completions.create({ model: MODEL, messages, ...params } as any);
+      ? client.messages.create({ model: 'claude-sonnet-4-5', max_tokens: 5, messages, ...params }, createOptions)
+      : client.chat.completions.create({ model: MODEL, messages, ...params } as any, createOptions);
 
   return { client, timeline, received, sent, create };
 }
@@ -143,6 +147,59 @@ function fallbackOf(
 
 const VIOLATION = { rule_id: 'r1', type: 'contains_secret', severity: 9, action: 'block', details: {} };
 const DASHBOARD = 'https://signalvault.io/dashboard/apps/app_1/rules';
+
+describe('per-call metadata on the wire', () => {
+  describe.each(['openai', 'anthropic'] as const)('%s', (provider) => {
+    it.each(['normal', 'mirror', 'fallback'] as const)(
+      '%s: merges metadata into every correlated event without changing defaults for later calls',
+      async (mode) => {
+        const defaults = { user_id: 'default-user', feature: 'chat', enabled: true, count: 10, label: 'default' };
+        const overrides = { user_id: 'call-user', request: 'one', enabled: false, count: 0, label: null };
+        const expected = {
+          user_id: 'call-user', feature: 'chat', request: 'one', enabled: false, count: 0, label: null,
+        };
+        const { client, received, sent, timeline, create } = setup(
+          mode === 'fallback' ? { status: 503 } : { status: 200, body: { decision: 'allow' } },
+          { provider, metadata: defaults, mirrorMode: mode === 'mirror' }
+        );
+
+        await create({}, { metadata: overrides });
+        await settle(client);
+        const firstEvents = received.splice(0);
+        const firstTimeline = timeline.splice(0);
+        expect(firstTimeline).toEqual(
+          mode === 'mirror' ? ['provider', 'preflight', 'ai.response']
+            : mode === 'fallback' ? ['preflight', 'fallback', 'provider', 'ai.response']
+              : ['preflight', 'provider', 'ai.response']
+        );
+        const eventTypes = mode === 'fallback' ? ['ai.request', 'ai.request', 'ai.response'] : ['ai.request', 'ai.response'];
+        expect(firstEvents.map(event => event.type)).toEqual(eventTypes);
+        const requestId = firstEvents[0].request_id;
+        expect(requestId).toEqual(expect.any(String));
+        for (const event of firstEvents) {
+          expect(event).toMatchObject({ request_id: requestId, provider });
+          expect(event.metadata).toEqual(expected);
+        }
+
+        // Per-call audit metadata must not leak into the model provider's request
+        // or become the defaults for the next call on the same client.
+        await create();
+        await settle(client);
+        expect(sent).toHaveLength(2);
+        for (const params of sent) expect(params).not.toHaveProperty('metadata');
+        expect(received.map(event => event.type)).toEqual(eventTypes);
+        const nextRequestId = received[0].request_id;
+        expect(nextRequestId).not.toBe(requestId);
+        for (const event of received) {
+          expect(event).toMatchObject({ request_id: nextRequestId, provider });
+          expect(event.metadata).toEqual({
+            user_id: 'default-user', feature: 'chat', enabled: true, count: 10, label: 'default',
+          });
+        }
+      }
+    );
+  });
+});
 
 // ---------------------------------------------------------------------------
 // No decision, nothing stored: failMode decides
